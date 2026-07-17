@@ -1,0 +1,4545 @@
+# =============================================================================
+# COMPUTER VISION MIXING ANALYSIS PIPELINE
+# =============================================================================
+#
+# Project:
+#     Relative Mixing Index (RMI) + Bubble Tracking + Time-Series Analysis
+#
+# Description
+# -----------
+# This program performs automated image analysis on microfluidic mixing videos.
+#
+# The pipeline computes the Relative Mixing Index (RMI) using a custom grayscale
+# conversion method, detects and tracks bubbles at the outlet region, and
+# performs scientific time-series analysis of mixing behaviour.
+#
+# The system generates structured experimental workbooks containing:
+#
+#   • Frame-by-frame RMI measurements
+#   • Sigma variation measurements
+#   • Mixing rate calculations (dRMI/dt)
+#   • Steady-state detection
+#   • Bubble tracking trajectories
+#   • Bubble statistics
+#   • Calibration parameters
+#   • Experimental metadata
+#   • Summary performance metrics
+#
+#
+# Main Features
+# -------------
+# • Custom RGB grayscale optimisation
+# • Interactive fluid calibration
+# • ROI-based image processing
+# • 1D line-profile RMI computation
+# • Experimental baseline capture
+# • Bubble detection using contour analysis
+# • Persistent bubble tracking with IDs
+# • Centroid and trajectory extraction
+# • Running statistical analysis
+# • Mixing rate calculation
+# • Steady-state detection
+# • Bubble velocity and size statistics
+# • Live OpenCV graphical display
+# • Multi-sheet Excel experiment export
+#
+#
+# Program Structure
+# -----------------
+# Section 1  - Header & Imports
+#
+# Section 2  - ROI Extraction + Custom Grayscale + RMI Functions
+#
+# Section 3  - Calibration
+#
+# Section 4  - GUI Setup
+#
+# Section 5  - Experimental Configuration + ROI Definitions + Pipeline State Management
+#
+# Section 6  - Bubble Detection + Tracking
+#
+# Section 7  - Drawing Functions
+#
+# Section 8  - Frame Processing Pipeline
+#              - Preprocessing
+#              - Baseline Capture
+#              - RMI Computation
+#              - Bubble Detection
+#              - Visualisation
+#              - Frame Data Generation
+#
+# Section 9  - Video Processing
+#              - Frame acquisition
+#              - Time-series updating
+#              - Workbook data collection
+#
+# Section 10 - Scientific Analysis
+#              - Running statistics
+#              - Mixing rate calculation
+#              - Steady-state detection
+#              - Bubble statistics
+#
+# Section 11 - Experimental Workbook Export
+#              - RMI_TimeSeries worksheet
+#              - Bubble_Tracking worksheet
+#              - Metadata worksheet
+#              - Summary worksheet
+#
+# Section 12 - Main Program Execution
+#
+# =============================================================================
+
+# =============================================================================
+# IMPORT LIBRARIES
+# =============================================================================
+
+# -----------------------------
+# Standard Python Libraries
+# -----------------------------
+
+import os
+import time
+
+from datetime import datetime
+
+# -----------------------------
+# Numerical Processing
+# -----------------------------
+
+import numpy as np
+
+# -----------------------------
+# Computer Vision
+# -----------------------------
+
+import cv2
+
+# -----------------------------
+# Excel Workbook Export
+# -----------------------------
+
+from openpyxl import Workbook
+
+
+# =============================================================================
+# SECTION 2
+# ROI EXTRACTION + CUSTOM GRAYSCALE + RMI FUNCTIONS
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+# ROI Extraction
+# -----------------------------------------------------------------------------
+
+def extract_roi(image, roi):
+    """
+    Safely extracts a rectangular Region of Interest (ROI).
+
+    Parameters
+    ----------
+    image : ndarray
+        Input image.
+
+    roi : tuple
+        (y1, y2, x1, x2)
+
+    Returns
+    -------
+    ndarray
+        Extracted ROI.
+    """
+
+    y1, y2, x1, x2 = roi
+
+    height, width = image.shape[:2]
+
+    y1 = max(0, min(y1, height))
+    y2 = max(0, min(y2, height))
+
+    x1 = max(0, min(x1, width))
+    x2 = max(0, min(x2, width))
+
+    return image[y1:y2, x1:x2]
+
+
+# -----------------------------------------------------------------------------
+# Mean RGB from Calibration Patch
+# -----------------------------------------------------------------------------
+
+def get_patch_mean_rgb(image, centre, patch_size):
+    """
+    Computes the average RGB value inside a square calibration patch.
+
+    Parameters
+    ----------
+    image : ndarray
+
+    centre : tuple
+        (x, y)
+
+    Note:
+    - Calibration coordinates use (x,y)
+    - ROI coordinates use (y,x)
+
+    patch_size : int
+
+    Returns
+    -------
+    ndarray
+        Mean RGB values as [R, G, B].
+    """
+
+    x, y = centre
+
+    half = patch_size // 2
+
+    x1 = max(0, x - half)
+    x2 = min(image.shape[1], x + half)
+
+    y1 = max(0, y - half)
+    y2 = min(image.shape[0], y + half)
+
+    patch = image[y1:y2, x1:x2]
+
+    mean_bgr = patch.reshape(-1, 3).mean(axis=0)
+
+    b, g, r = mean_bgr
+
+    return np.array([r, g, b], dtype=np.float32)
+
+
+# -----------------------------------------------------------------------------
+# Custom Grayscale Conversion
+# -----------------------------------------------------------------------------
+
+def grayscale_with_weights(image, weights):
+    """
+    Converts a BGR image into a custom grayscale image using
+    optimised RGB weighting.
+
+    Parameters
+    ----------
+    image : ndarray
+
+    weights : tuple
+        (R_weight, G_weight, B_weight)
+
+    Returns
+    -------
+    ndarray
+        Custom grayscale image.
+    """
+
+    r_weight, g_weight, b_weight = weights
+
+    grayscale = (
+        image[:, :, 2] * r_weight +
+        image[:, :, 1] * g_weight +
+        image[:, :, 0] * b_weight
+    )
+
+    return np.clip(grayscale, 0, 255).astype(np.uint8)
+
+
+# -----------------------------------------------------------------------------
+# 1D Line Profile
+# -----------------------------------------------------------------------------
+
+def compute_line_profile(gray_roi, axis):
+    """
+    Computes a one-dimensional intensity profile.
+
+    axis = 0
+        Average each column.
+
+    axis = 1
+        Average each row.
+    """
+
+    return np.mean(gray_roi, axis=axis)
+
+
+# -----------------------------------------------------------------------------
+# Sigma Calculation
+# -----------------------------------------------------------------------------
+
+def compute_sigma(gray_roi, axis):
+    """
+    Computes the standard deviation of a 1D line profile.
+
+    Parameters
+    ----------
+    gray_roi : ndarray
+
+    axis : int
+
+    Returns
+    -------
+    float
+    """
+
+    profile = compute_line_profile(gray_roi, axis)
+
+    return float(np.std(profile))
+
+
+# -----------------------------------------------------------------------------
+# Baseline Sigma
+# -----------------------------------------------------------------------------
+
+def compute_baseline_sigma(interface_roi, axis):
+    """
+    Computes the experimental baseline sigma from the
+    interface ROI.
+
+    Parameters
+    ----------
+    interface_roi : ndarray
+
+    axis : int
+
+    Returns
+    -------
+    float
+    """
+
+    return compute_sigma(interface_roi, axis)
+
+
+# -----------------------------------------------------------------------------
+# Relative Mixing Index (RMI)
+# -----------------------------------------------------------------------------
+
+def compute_rmi(gray_roi, sigma_reference, axis):
+    """
+    Computes the Relative Mixing Index.
+
+    RMI = 1 - (sigma_mix / sigma_reference)
+
+    Parameters
+    ----------
+    gray_roi : ndarray
+
+    sigma_reference : float
+
+    axis : int
+
+    Returns
+    -------
+    tuple
+
+        rmi : float
+
+        sigma_mix : float
+    """
+
+    sigma_mix = compute_sigma(gray_roi, axis)
+
+    if sigma_reference is None or sigma_reference <= 0:
+        return 0.0, sigma_mix
+
+    rmi = 1.0 - (sigma_mix / sigma_reference)
+
+    rmi = np.clip(rmi, 0.0, 1.0)
+
+    return float(rmi), float(sigma_mix)
+
+# =============================================================================
+# SECTION 3
+# CALIBRATION
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Mouse Callback
+# -----------------------------------------------------------------------------
+
+CALIBRATION_POINTS = []
+
+ROI_POINTS = []
+
+def calibration_mouse_callback(event, x, y, flags, param):
+    """
+    Records calibration points selected by the user.
+
+    Selection order
+    ---------------
+    1. Blue fluid
+    2. Yellow fluid
+    """
+
+    global CALIBRATION_POINTS
+
+    if event != cv2.EVENT_LBUTTONDOWN:
+        return
+
+    CALIBRATION_POINTS.append((x, y))
+
+    print(f"Selected Point {len(CALIBRATION_POINTS)}: x={x}, y={y}")
+    
+# -----------------------------------------------------------------------------
+# Separation Score
+# -----------------------------------------------------------------------------
+
+def separation_score(blue_rgb, yellow_rgb, weights):
+    """
+    Calculates the grayscale separation score for a set
+    of RGB weights.
+
+    Larger scores indicate better separation between the
+    three calibration fluids.
+    """
+
+    blue_gray = np.dot(blue_rgb, weights)
+    yellow_gray = np.dot(yellow_rgb, weights)
+
+    score = (
+        abs(blue_gray - yellow_gray)
+    )
+
+    return float(score)
+
+
+# -----------------------------------------------------------------------------
+# Optimise RGB Weights
+# -----------------------------------------------------------------------------
+
+def optimise_grayscale_weights(blue_rgb, yellow_rgb):
+    """
+    Searches for the RGB weighting that maximises
+    grayscale separation between calibration fluids.
+
+    Returns
+    -------
+    best_weights : tuple
+
+    best_score : float
+    """
+
+    best_score = -np.inf
+    best_weights = None
+
+    step = 0.05
+
+    for r in np.arange(0, 1.0 + step, step):
+
+        for g in np.arange(0, 1.0 - r + step, step):
+
+            b = 1.0 - r - g
+
+            if b < 0:
+                continue
+
+            weights = (r, g, b)
+
+            score = separation_score(
+                blue_rgb,
+                yellow_rgb,
+                weights
+            )
+
+            if score > best_score:
+
+                best_score = score
+                best_weights = weights
+
+    return best_weights, float(best_score)
+
+
+# -----------------------------------------------------------------------------
+# Calculate Sigma Max
+# -----------------------------------------------------------------------------
+
+def calculate_sigma_max(
+    image,
+    fluid1,
+    fluid2,
+    weights,
+    patch_size
+):
+    """
+    Calculates the theoretical maximum sigma using two
+    unmixed calibration patches.
+    """
+
+    def extract_gray_patch(centre):
+
+        patch = extract_roi(
+
+            image,
+
+            (
+                centre[1] - patch_size // 2,
+                centre[1] + patch_size // 2,
+                centre[0] - patch_size // 2,
+                centre[0] + patch_size // 2
+            )
+        )
+
+        gray = grayscale_with_weights(
+            patch,
+            weights
+        )
+
+        return gray.flatten()
+
+    patch1 = extract_gray_patch(fluid1)
+    patch2 = extract_gray_patch(fluid2)
+
+    n = min(len(patch1), len(patch2))
+
+    synthetic_interface = np.concatenate(
+        (
+            patch1[:n],
+            patch2[:n]
+        )
+    )
+
+    return float(np.std(synthetic_interface))
+
+# -----------------------------------------------------------------------------
+# ROI Mouse Callback
+# -----------------------------------------------------------------------------
+
+def roi_mouse_callback(event, x, y, flags, param):
+    """
+    Records ROI centre points selected by the user.
+
+    Selection order
+    ---------------
+    1. Interface
+    2. Mixer 1
+    3. Mixer 2
+    4. Mixer 3
+    5. Mixer 4
+    6. Outlet
+    """
+
+    global ROI_POINTS
+
+    if event != cv2.EVENT_LBUTTONDOWN:
+        return
+
+    ROI_POINTS.append((x, y))
+
+    print(
+        f"Selected ROI {len(ROI_POINTS)}: "
+        f"x={x}, y={y}"
+    )
+
+
+# -----------------------------------------------------------------------------
+# Interactive Calibration
+# -----------------------------------------------------------------------------
+
+def run_calibration(video_source, patch_size):
+    """
+    Performs interactive calibration.
+
+    Workflow
+    --------
+    • Open calibration video
+    • Pause on representative frame
+    • Select Blue patch
+    • Select Yellow patch
+    • Optimise grayscale weights
+    • Calculate theoretical sigma_max
+
+    Returns
+    -------
+    dict
+
+        {
+            "weights",
+            "sigma_max",
+            "fluid_intensities"
+        }
+    """
+
+    global CALIBRATION_POINTS
+
+    CALIBRATION_POINTS = []
+
+    cap = cv2.VideoCapture(video_source)
+
+    if not cap.isOpened():
+        raise RuntimeError("Unable to open calibration video.")
+
+    paused = False
+    calibration_frame = None
+
+    cv2.namedWindow("Calibration")
+
+    cv2.setMouseCallback(
+        "Calibration",
+        calibration_mouse_callback
+    )
+
+    print("\n==============================")
+    print("CALIBRATION")
+    print("==============================")
+    print("SPACE : Pause / Resume")
+    print("R     : Reset selections")
+    print("ESC   : Cancel")
+    print("")
+    print("Click in order:")
+    print("1. Blue")
+    print("2. Yellow")
+
+    labels = ["Blue", "Yellow"]
+
+    while True:
+
+        # ----------------------------------------------------------
+        # Read next frame while video is playing
+        # ----------------------------------------------------------
+
+        if not paused:
+
+            ret, frame = cap.read()
+
+            if not ret:
+                break
+
+            calibration_frame = frame.copy()
+
+        # ----------------------------------------------------------
+        # Nothing to display yet
+        # ----------------------------------------------------------
+
+        if calibration_frame is None:
+
+            continue
+
+        # ----------------------------------------------------------
+        # Draw overlays
+        # ----------------------------------------------------------
+
+        display = calibration_frame.copy()
+
+        for i, centre in enumerate(CALIBRATION_POINTS):
+
+            x, y = centre
+
+            half = patch_size // 2
+
+            x1 = x - half
+            y1 = y - half
+
+            x2 = x + half
+            y2 = y + half
+
+            cv2.rectangle(
+
+                display,
+
+                (x1, y1),
+
+                (x2, y2),
+
+                COLOURS["ROI"],
+
+                2
+
+            )
+
+            cv2.circle(
+
+                display,
+
+                (x, y),
+
+                3,
+
+                COLOURS["CENTROID"],
+
+                -1
+
+            )
+
+            put_text(
+
+                display,
+
+                labels[i],
+
+                (x1, y1 - 8),
+
+                COLOURS["ROI"],
+
+                scale=0.5,
+
+                thickness=1
+
+            )
+
+        draw_calibration_overlay(display)
+
+        cv2.imshow(
+
+            "Calibration",
+
+            display
+
+        )
+
+        # ----------------------------------------------------------
+        # Keyboard controls
+        # ----------------------------------------------------------
+
+        key = cv2.waitKey(20) & 0xFF
+
+        if key == 27:
+
+            cap.release()
+            cv2.destroyWindow("Calibration")
+
+            raise RuntimeError(
+                "Calibration cancelled."
+            )
+
+        elif key == 32:
+
+            paused = not paused
+
+        elif key == ord("r"):
+
+            CALIBRATION_POINTS.clear()
+
+            print("\nCalibration reset.")
+            print("Click:")
+            print("1. Blue")
+            print("2. Yellow")
+
+        if len(CALIBRATION_POINTS) == 2:
+
+            break
+
+    # --------------------------------------------------------------
+    # Calculate calibration
+    # --------------------------------------------------------------
+
+    blue_xy, yellow_xy = CALIBRATION_POINTS
+
+    blue_rgb = get_patch_mean_rgb(
+
+        calibration_frame,
+
+        blue_xy,
+
+        patch_size
+
+    )
+
+    yellow_rgb = get_patch_mean_rgb(
+
+        calibration_frame,
+
+        yellow_xy,
+
+        patch_size
+
+    )
+
+    weights, score = optimise_grayscale_weights(
+
+        blue_rgb,
+
+        yellow_rgb
+
+    )
+
+    sigma_max = calculate_sigma_max(
+
+        calibration_frame,
+
+        blue_xy,
+
+        yellow_xy,
+
+        weights,
+
+        patch_size
+
+    )
+
+    fluid_intensities = {
+
+        "Blue": float(np.dot(blue_rgb, weights)),
+
+        "Yellow": float(np.dot(yellow_rgb, weights))
+
+    }
+
+    calibration = {
+
+        "weights": weights,
+
+        "sigma_max": sigma_max,
+
+        "fluid_intensities": fluid_intensities
+
+    }
+
+    print("\nCalibration Complete")
+    print("----------------------------")
+
+    print(
+        f"RGB Weights : "
+        f"R={weights[0]:.2f} "
+        f"G={weights[1]:.2f} "
+        f"B={weights[2]:.2f}"
+    )
+
+    print(f"Separation Score : {score:.2f}")
+    print(f"Theoretical σmax : {sigma_max:.3f}")
+
+    cap.release()
+
+    cv2.destroyWindow("Calibration")
+
+    return calibration
+
+# -----------------------------------------------------------------------------
+# Interactive ROI Selection
+# -----------------------------------------------------------------------------
+
+def run_roi_selection(video_source):
+    """
+    Allows the user to select the centres of every ROI.
+
+    Returns
+    -------
+    dict
+
+    Dictionary containing the selected ROIs.
+    """
+
+    global ROI_POINTS
+    
+
+    ROI_POINTS = []
+
+    cap = cv2.VideoCapture(video_source)
+
+    if not cap.isOpened():
+        raise RuntimeError("Unable to open video.")
+
+    paused = False
+    frame = None
+
+    cv2.namedWindow("ROI Selection")
+
+    cv2.setMouseCallback(
+        "ROI Selection",
+        roi_mouse_callback
+    )
+
+    print("\n==============================")
+    print("ROI SELECTION")
+    print("==============================")
+    print("SPACE : Pause")
+    print("R     : Reset selections")
+    print("ESC   : Cancel")
+    print("")
+    print("Click:")
+    print("1. Interface")
+    print("2. Mixer 1")
+    print("3. Mixer 2")
+    print("4. Mixer 3")
+    print("5. Mixer 4")
+    print("6. Outlet")
+
+    while True:
+
+        if not paused:
+
+            success, image = cap.read()
+
+            if not success:
+                break
+
+            frame = image.copy()
+
+            display = frame.copy()
+
+        for i, centre in enumerate(ROI_POINTS):
+
+            name = ROI_SELECTION_ORDER[i]
+
+            width, height = get_roi_size(name)
+
+            roi = roi_from_center(
+
+                centre,
+
+                width,
+
+                height
+
+            )
+
+            y1, y2, x1, x2 = roi
+
+            cv2.rectangle(
+                display,
+                (x1, y1),
+                (x2, y2),
+                COLOURS["ROI"],
+                2
+            )
+
+            cv2.circle(
+                display,
+                centre,
+                3,
+                COLOURS["BUBBLE"],
+                -1
+            )
+
+            put_text(
+                display,
+                name,
+                (x1, y1 - 8),
+                COLOURS["ROI"],
+                scale=0.50,
+                thickness=1
+            )
+
+        draw_roi_overlay(display)
+
+        cv2.imshow(
+
+            "ROI Selection",
+
+            display
+
+        )
+
+        key = cv2.waitKey(20) & 0xFF
+
+        if key == 27:
+
+            cap.release()
+            cv2.destroyWindow("ROI Selection")
+
+            raise RuntimeError(
+                "ROI selection cancelled."
+            )
+
+        elif key == 32:
+
+            paused = not paused
+
+        elif key == ord("r"):
+
+            ROI_POINTS.clear()
+
+            print("\nROI selections reset.")
+
+        if len(ROI_POINTS) == 6:
+            break
+
+    roi_centres = dict(zip(ROI_SELECTION_ORDER, ROI_POINTS))
+
+    STATE["roi_centres"] = roi_centres
+
+
+    STATE["rois"] = {}
+
+    for name, centre in roi_centres.items():
+
+        width, height = get_roi_size(name)
+
+        STATE["rois"][name] = roi_from_center(
+            centre,
+            width,
+            height
+        )
+
+    cap.release()
+    cv2.destroyWindow("ROI Selection")
+
+    print("\nSelected ROIs")
+
+    for name, roi in STATE["rois"].items():
+        print(f"{name}: {roi}")
+
+    return STATE["rois"]
+
+# =============================================================================
+# SECTION 4
+# GUI SETUP
+# =============================================================================
+
+# Master display scale
+DISPLAY_SCALE = 1.0
+
+# -----------------------------------------------------------------------------
+# Window Configuration
+# -----------------------------------------------------------------------------
+
+WINDOW_CONFIG = {
+
+    "Sigma Plot": {
+    "size": (400, 250),
+    "position": (1220, 850),
+    "flags": cv2.WINDOW_NORMAL
+    },
+
+    "RMI Plot": {
+    "size": (400, 250),
+    "position": (1640, 20),
+    "flags": cv2.WINDOW_NORMAL
+    },
+
+    "Bubbles Plot": {
+        "size": (400, 250),
+        "position": (1640, 580),
+        "flags": cv2.WINDOW_NORMAL
+    },
+
+    "Main Frame": {
+        "size": (1200, 800),
+        "position": (0, 0),
+        "flags": cv2.WINDOW_NORMAL | cv2.WINDOW_FREERATIO
+    },
+
+    "Custom Grayscale": {
+        "size": (400, 250),
+        "position": (1220, 20),
+        "flags": cv2.WINDOW_NORMAL
+    },
+
+    "Outlet ROI": {
+        "size": (400, 250),
+        "position": (1220, 300),
+        "flags": cv2.WINDOW_NORMAL
+    },
+
+    "Bubble Threshold": {
+        "size": (400, 250),
+        "position": (1640, 300),
+        "flags": cv2.WINDOW_NORMAL
+    },
+
+    "Baseline Interface": {
+        "size": (320, 220),
+        "position": (1220, 580),
+        "flags": cv2.WINDOW_NORMAL
+    }
+
+}
+
+
+# -----------------------------------------------------------------------------
+# Create GUI Windows
+# -----------------------------------------------------------------------------
+
+def create_windows():
+    """
+    Creates every GUI window defined in WINDOW_CONFIG.
+
+    Window layout can be modified simply by changing
+    WINDOW_CONFIG without editing this function.
+    """
+
+    for window_name, settings in WINDOW_CONFIG.items():
+
+        cv2.namedWindow(
+
+            window_name,
+
+            settings["flags"]
+
+        )
+
+        width, height = settings["size"]
+
+        cv2.resizeWindow(
+
+            window_name,
+
+            width,
+
+            height
+
+        )
+
+        x, y = settings["position"]
+
+        cv2.moveWindow(
+
+            window_name,
+
+            x,
+
+            y
+
+        )
+
+
+# -----------------------------------------------------------------------------
+# Display Helper
+# -----------------------------------------------------------------------------
+
+def show_window(window_name, image):
+    """
+    Displays an image if it exists.
+
+    Prevents accidental crashes caused by attempting
+    to display empty images.
+    """
+
+    if image is None:
+        return
+
+    if image.size == 0:
+        return
+
+    cv2.imshow(window_name, image)
+
+
+# -----------------------------------------------------------------------------
+# Close GUI
+# -----------------------------------------------------------------------------
+
+def destroy_windows():
+    """
+    Closes all OpenCV GUI windows.
+    """
+
+    cv2.destroyAllWindows()
+
+# =============================================================================
+# SECTION 5
+# EXPERIMENT CONFIGURATION + ROI DEFINITIONS + PIPELINE STATE MANAGEMENT
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# User Settings
+# -----------------------------------------------------------------------------
+
+VIDEO_SOURCE = r"data/videos/successful chips/Chip2.mp4"
+
+PATCH_SIZE = 15
+
+ROI_WIDTH = 10
+ROI_HEIGHT = 10
+
+# -----------------------------------------------------------------------------
+# Output folders
+# -----------------------------------------------------------------------------
+
+OUTPUT_FOLDER = "outputs"
+
+WORKBOOK_FOLDER = os.path.join(OUTPUT_FOLDER,"workbooks")
+
+# Outlet bubble detection ROI size
+
+OUTLET_WIDTH = 25
+OUTLET_HEIGHT = 35
+
+# -----------------------------------------------------------------------------
+# ROI Selection Order
+# -----------------------------------------------------------------------------
+
+ROI_SELECTION_ORDER = [
+
+    "Interface",
+
+    "Mixer 1",
+
+    "Mixer 2",
+
+    "Mixer 3",
+
+    "Mixer 4",
+
+    "Outlet"
+
+]
+
+# -----------------------------------------------------------------------------
+# ROI Size Helper
+# -----------------------------------------------------------------------------
+
+def get_roi_size(name):
+    """
+    Returns the fixed dimensions of an ROI.
+    """
+
+    if name == "Outlet":
+
+        return OUTLET_WIDTH, OUTLET_HEIGHT
+
+    return ROI_WIDTH, ROI_HEIGHT
+
+
+BASELINE_CAPTURE_FRAME = 30
+
+BUBBLE_AREA_RATIO = 0.05
+
+MAX_HISTORY = 1000
+
+# -----------------------------------------------------------------------------
+# Bubble Tracking Parameters
+# -----------------------------------------------------------------------------
+
+TRACKING_DISTANCE = 25      # pixels
+
+MAX_MISSING_FRAMES = 10
+
+# =============================================================================
+# Scientific Time-Series Analysis Parameters
+# =============================================================================
+
+STEADY_STATE_WINDOW = 50
+# Number of frames used for rolling standard deviation
+
+STEADY_STATE_THRESHOLD = 0.01
+# Maximum RMI standard deviation considered steady state
+
+
+# -----------------------------------------------------------------------------
+# ROI Helper
+# -----------------------------------------------------------------------------
+
+def roi_from_center(center, width=ROI_WIDTH, height=ROI_HEIGHT):
+    """
+    Creates a rectangular ROI from its centre point.
+
+    Parameters
+    ----------
+    center : tuple
+        (x, y)
+
+    width : int
+
+    height : int
+
+    Returns
+    -------
+    tuple
+
+        (y1, y2, x1, x2)
+    """
+
+    x, y = center
+
+    half_width = width // 2
+    half_height = height // 2
+
+    return (
+
+        y - half_height,
+        y + half_height,
+
+        x - half_width,
+        x + half_width
+
+    )
+
+
+
+
+# -----------------------------------------------------------------------------
+# Line Profile Directions
+#
+# axis = 0 → Average columns
+# axis = 1 → Average rows
+# -----------------------------------------------------------------------------
+
+PROFILE_AXES = {
+
+    "Interface": 0,
+
+    "Mixer 1": 0,
+
+    "Mixer 2": 0,
+
+    "Mixer 3": 0,
+
+    "Mixer 4": 0
+
+}
+
+
+# -----------------------------------------------------------------------------
+# Display Colours (BGR)
+# -----------------------------------------------------------------------------
+
+COLOURS = {
+
+    "ROI": (255, 0, 255),
+
+    "TEXT": (255, 255, 255),
+
+    "BUBBLE": (0, 0, 255),
+
+    "BASELINE_TEXT": (0, 0, 0),
+
+    "CENTROID": (0,255,0),
+
+    "TRACK": (0,255,255)
+
+}
+
+
+# -----------------------------------------------------------------------------
+# Runtime State
+# -----------------------------------------------------------------------------
+
+STATE = {
+
+    # -----------------------------
+    # Experiment Information
+    # -----------------------------
+
+    "experiment_start_time": datetime.now(),
+
+    # -----------------------------
+    # Bubble Tracking
+    # -----------------------------
+    "tracks": {},
+
+    "next_track_id": 1,
+
+    # -----------------------------
+    # Frame Information
+    # -----------------------------
+
+    "frame_count": 0,
+
+    "fps": 0.0,
+
+    "video_fps": 0.0,
+
+    # -----------------------------
+    # Calibration
+    # -----------------------------
+
+    "weights": None,
+
+    "sigma_max": None,
+
+    "fluid_intensities": None,
+
+    # -----------------------------
+    # ROI selection
+    # -----------------------------
+
+
+    "roi_centres": {},
+
+    "rois": {},
+
+    # -----------------------------
+    # Baseline
+    # -----------------------------
+
+    "baseline_sigma": None,
+
+    "baseline_roi": None,
+
+    # -----------------------------
+    # Current Measurements
+    # -----------------------------
+
+    "rmi": {},
+
+    "sigma": {},
+
+
+    # ---------------------------------
+    # Workbook Buffers
+    # ---------------------------------
+
+    "rmi_rows": [],
+
+    "bubble_rows": [],
+
+
+    # ==============================
+    # TIME SERIES BUFFERS (NEW)
+    # ==============================
+
+    "t": [],
+
+    "rmi_history": {
+        "Interface": [],
+        "Mixer 1": [],
+        "Mixer 2": [],
+        "Mixer 3": [],
+        "Mixer 4": []
+    },
+
+    "sigma_history": {
+        "Interface": [],
+        "Mixer 1": [],
+        "Mixer 2": [],
+        "Mixer 3": [],
+        "Mixer 4": []
+    },
+
+    "bubble_history": [],
+
+    "bubble_velocity_history": [],
+
+    "fps_history": [],
+    
+
+    # ==============================
+    # SCIENTIFIC TIME SERIES DATA
+    # ==============================
+
+    "rmi_statistics": {},
+
+    "mixing_rate": {
+
+        "Interface": [],
+        "Mixer 1": [],
+        "Mixer 2": [],
+        "Mixer 3": [],
+        "Mixer 4": []
+
+    },
+
+    "steady_state": {
+
+        "detected": False,
+        "frame": None,
+        "time": None,
+        "sigma": None
+
+    },
+
+    "bubble_statistics": {
+
+        "active_tracks": 0,
+
+        "mean_area": 0,
+
+        "largest_area": 0,
+
+        "smallest_area": 0,
+
+        "mean_age": 0,
+
+        "max_age": 0
+
+    }
+
+}
+
+# =============================================================================
+# SECTION 6
+# BUBBLE DETECTION + TRACKING
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Bubble Detection Parameters
+# -----------------------------------------------------------------------------
+
+GAUSSIAN_KERNEL = (5, 5)
+
+ADAPTIVE_BLOCK_SIZE = 11
+
+ADAPTIVE_C = 2
+
+MIN_CIRCULARITY = 0.20
+
+# -----------------------------------------------------------------------------
+# Preprocessing
+# -----------------------------------------------------------------------------
+
+def preprocess_outlet_roi(outlet_roi):
+    """
+    Preprocesses the outlet ROI prior to thresholding.
+
+    Processing steps
+    ----------------
+    1. Convert to grayscale
+    2. Gaussian blur
+    3. Histogram equalisation
+
+    Returns
+    -------
+    ndarray
+        Enhanced grayscale image.
+    """
+
+    gray = cv2.cvtColor(
+        outlet_roi,
+        cv2.COLOR_BGR2GRAY
+    )
+
+    gray = cv2.GaussianBlur(
+        gray,
+        GAUSSIAN_KERNEL,
+        0
+    )
+
+    gray = cv2.equalizeHist(gray)
+
+    return gray
+
+
+# -----------------------------------------------------------------------------
+# Thresholding
+# -----------------------------------------------------------------------------
+
+def threshold_outlet_roi(gray_image):
+    """
+    Applies adaptive thresholding to produce a binary
+    image suitable for contour extraction.
+    """
+
+    binary = cv2.adaptiveThreshold(
+
+        gray_image,
+
+        255,
+
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+
+        cv2.THRESH_BINARY_INV,
+
+        ADAPTIVE_BLOCK_SIZE,
+
+        ADAPTIVE_C
+
+    )
+
+    return binary
+
+
+# -----------------------------------------------------------------------------
+# Contour Extraction
+# -----------------------------------------------------------------------------
+
+def find_bubble_contours(binary_image):
+    """
+    Extracts all external contours from the threshold image.
+    """
+
+    contours, _ = cv2.findContours(
+
+        binary_image,
+
+        cv2.RETR_EXTERNAL,
+
+        cv2.CHAIN_APPROX_SIMPLE
+
+    )
+
+    return contours
+
+
+# -----------------------------------------------------------------------------
+# Contour Filtering
+# -----------------------------------------------------------------------------
+
+def filter_bubble_contours(contours, outlet_roi):
+    """
+    Removes contours that do not satisfy the
+    bubble size and circularity requirements.
+
+    Returns
+    -------
+    accepted_contours : list
+
+    area_threshold : float
+    """
+
+    outlet_area = (
+
+        outlet_roi.shape[0]
+
+        *
+
+        outlet_roi.shape[1]
+
+    )
+
+    area_threshold = outlet_area * BUBBLE_AREA_RATIO
+
+    accepted = []
+
+    for contour in contours:
+
+        area = cv2.contourArea(contour)
+
+        if area < area_threshold:
+            continue
+
+        perimeter = cv2.arcLength(
+            contour,
+            True
+        )
+
+        if perimeter == 0:
+            continue
+
+        circularity = (
+
+            4
+
+            *
+
+            np.pi
+
+            *
+
+            area
+
+        ) / (perimeter ** 2)
+
+        if circularity < MIN_CIRCULARITY:
+            continue
+
+        accepted.append(contour)
+
+    return accepted, area_threshold
+
+# -----------------------------------------------------------------------------
+# Bubble Feature Extraction
+# -----------------------------------------------------------------------------
+
+def build_bubble_objects(contours):
+    """
+    Converts contours into structured bubble objects.
+
+    Parameters
+    ----------
+    contours : list
+
+    Returns
+    -------
+    list
+        Bubble objects ready for tracking.
+    """
+
+    bubbles = []
+
+    for contour in contours:
+
+        area = cv2.contourArea(contour)
+
+        perimeter = cv2.arcLength(
+            contour,
+            True
+        )
+
+        if perimeter == 0:
+            continue
+
+        circularity = (
+
+            4
+            * np.pi
+            * area
+
+        ) / (perimeter ** 2)
+
+        moments = cv2.moments(contour)
+
+        if moments["m00"] == 0:
+            continue
+
+        cx = int(moments["m10"] / moments["m00"])
+        cy = int(moments["m01"] / moments["m00"])
+
+        x, y, w, h = cv2.boundingRect(contour)
+
+        bubbles.append({
+
+            "id": None,
+
+            "centroid": (cx, cy),
+
+            "area": float(area),
+
+            "bounding_box": (x, y, w, h),
+
+            "circularity": float(circularity),
+
+            "contour": contour
+
+        })
+
+    return bubbles
+
+# -----------------------------------------------------------------------------
+# Complete Bubble Detection Pipeline
+# -----------------------------------------------------------------------------
+
+def detect_bubbles(outlet_roi):
+    """
+    Complete bubble detection and tracking pipeline.
+
+    Workflow
+    --------
+    1. Preprocess outlet ROI
+    2. Threshold image
+    3. Extract contours
+    4. Filter contours
+    5. Build structured bubble objects
+    6. Update persistent tracks
+    7. Update program state
+
+    Returns
+    -------
+    dict
+
+        {
+            "bubbles",
+            "count",
+            "threshold_image",
+            "area_threshold"
+        }
+    """
+
+    # ---------------------------------------------------------
+    # Preprocessing
+    # ---------------------------------------------------------
+
+    gray = preprocess_outlet_roi(
+        outlet_roi
+    )
+
+    binary = threshold_outlet_roi(
+        gray
+    )
+
+    # ---------------------------------------------------------
+    # Contour extraction
+    # ---------------------------------------------------------
+
+    contours = find_bubble_contours(
+        binary
+    )
+
+    accepted_contours, area_threshold = filter_bubble_contours(
+        contours,
+        outlet_roi
+    )
+
+    # ---------------------------------------------------------
+    # Build structured detections
+    # ---------------------------------------------------------
+
+    bubble_objects = build_bubble_objects(
+        accepted_contours
+    )
+
+    # ---------------------------------------------------------
+    # Assign persistent IDs
+    # ---------------------------------------------------------
+
+    bubble_objects = update_tracks(
+        bubble_objects
+    )
+
+    # ---------------------------------------------------------
+    # Package results
+    # ---------------------------------------------------------
+
+    results = {
+
+        "bubbles": bubble_objects,
+
+        "count": len(bubble_objects),
+
+        "threshold_image": binary,
+
+        "area_threshold": area_threshold
+
+    }
+
+    return results
+
+
+# -----------------------------------------------------------------------------
+# SECTION 6.5 Bubble Tracking
+# -----------------------------------------------------------------------------
+def centroid_distance(c1, c2):
+    """
+    Euclidean distance between two centroids.
+    """
+
+    return np.linalg.norm(
+
+        np.array(c1) -
+
+        np.array(c2)
+
+    )
+
+def update_tracks(bubble_objects):
+    """
+    Updates persistent bubble tracks using nearest-neighbour matching.
+
+    Parameters
+    ----------
+    bubble_objects : list
+        List of detected bubble dictionaries.
+
+    Returns
+    -------
+    list
+        Bubble objects with assigned IDs.
+    """
+
+    # ---------------------------------------------------------
+    # Increase missing count for every existing track
+    # ---------------------------------------------------------
+
+    for track in STATE["tracks"].values():
+        track["missing"] += 1
+
+    # Tracks already matched this frame
+    used_tracks = set()
+
+    MAX_HISTORY = 25
+
+    # ---------------------------------------------------------
+    # Match every detected bubble
+    # ---------------------------------------------------------
+
+    for bubble in bubble_objects:
+
+        best_track = None
+        best_distance = np.inf
+
+        for track in STATE["tracks"].values():
+
+            # Prevent multiple bubbles using the same track
+            if track["id"] in used_tracks:
+                continue
+
+            distance = centroid_distance(
+                bubble["centroid"],
+                track["centroid"]
+            )
+
+            if distance < best_distance:
+                best_distance = distance
+                best_track = track
+
+        # -----------------------------------------------------
+        # Existing track found
+        # -----------------------------------------------------
+
+        if (
+            best_track is not None
+            and best_distance < TRACKING_DISTANCE
+        ):
+
+            previous = best_track["centroid"]
+
+
+            current = bubble["centroid"]
+
+
+            velocity = centroid_distance(
+                previous,
+                current
+            )
+
+
+            best_track["previous_centroid"] = previous
+
+            best_track["centroid"] = current
+
+            best_track["velocity"] = velocity
+
+
+            best_track["area"] = bubble["area"]
+            best_track["missing"] = 0
+            best_track["age"] += 1
+
+            best_track["history"].append(
+                bubble["centroid"]
+            )
+
+            if len(best_track["history"]) > MAX_HISTORY:
+                best_track["history"].pop(0)
+
+            bubble["id"] = best_track["id"]
+
+            used_tracks.add(best_track["id"])
+
+        # -----------------------------------------------------
+        # Create new track
+        # -----------------------------------------------------
+
+        else:
+
+            new_id = STATE["next_track_id"]
+            STATE["next_track_id"] += 1
+
+            STATE["tracks"][new_id] = {
+
+                "id": new_id,
+
+                "centroid": bubble["centroid"],
+
+                "previous_centroid": bubble["centroid"],
+
+                "area": bubble["area"],
+
+                "velocity": 0.0,
+
+                "missing": 0,
+
+                "age": 1,
+
+                "history": [
+                    bubble["centroid"]
+                ]
+
+            }
+
+            bubble["id"] = new_id
+
+            used_tracks.add(new_id)
+
+    # ---------------------------------------------------------
+    # Remove expired tracks
+    # ---------------------------------------------------------
+
+    expired_tracks = [
+
+        track_id
+
+        for track_id, track in STATE["tracks"].items()
+
+        if track["missing"] > MAX_MISSING_FRAMES
+
+    ]
+
+    for track_id in expired_tracks:
+        del STATE["tracks"][track_id]
+
+    return bubble_objects
+
+# =============================================================================
+# SECTION 7
+# DRAWING FUNCTIONS
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+# Text Helper
+# -----------------------------------------------------------------------------
+
+def put_text(
+    image,
+    text,
+    position,
+    colour,
+    scale=0.65,
+    thickness=2
+):
+    """
+    Draw anti-aliased text onto an image.
+    """
+
+    cv2.putText(
+
+        image,
+
+        text,
+
+        position,
+
+        cv2.FONT_HERSHEY_DUPLEX,
+
+        scale,
+
+        colour,
+
+        thickness,
+
+        cv2.LINE_AA
+
+    )
+
+# -----------------------------------------------------------------------------
+# Calibration Overlay
+# -----------------------------------------------------------------------------
+
+def draw_calibration_overlay(display):
+    """
+    Draws the calibration instructions onto the image.
+    """
+
+    instructions = [
+
+        "SPACE : Pause / Resume",
+
+        "R : Reset",
+
+        "ESC : Cancel"
+
+    ]
+
+    for i, text in enumerate(instructions):
+
+        put_text(
+
+            display,
+
+            text,
+
+            (10, 25 + i * 22),
+
+            (255, 255, 255),
+
+            scale=0.55,
+
+            thickness=1
+
+        )
+
+    labels = [
+
+        "Blue",
+
+        "Yellow"
+
+    ]
+
+    if len(CALIBRATION_POINTS) < len(labels):
+
+        put_text(
+
+            display,
+
+            f"Select: {labels[len(CALIBRATION_POINTS)]}",
+
+            (10, 105),
+
+            (0, 255, 255),
+
+            scale=0.65,
+
+            thickness=2
+
+        )
+
+    else:
+
+        put_text(
+
+            display,
+
+            "Calibration Complete",
+
+            (10, 105),
+
+            (0, 255, 0),
+
+            scale=0.65,
+
+            thickness=2
+
+        )
+
+# -----------------------------------------------------------------------------
+# ROI Overlay
+# -----------------------------------------------------------------------------
+def draw_roi_overlay(display):
+    """
+    Draws the ROI selection instructions.
+    """
+
+    instructions = [
+
+        "SPACE : Pause / Resume",
+
+        "R : Reset",
+
+        "ESC : Cancel"
+
+    ]
+
+    for i, text in enumerate(instructions):
+
+        put_text(
+
+            display,
+
+            text,
+
+            (10, 25 + i * 22),
+
+            (255, 255, 255),
+
+            scale=0.55,
+
+            thickness=1
+
+        )
+
+    if len(ROI_POINTS) < len(ROI_SELECTION_ORDER):
+
+        put_text(
+
+            display,
+
+            f"Select: {ROI_SELECTION_ORDER[len(ROI_POINTS)]}",
+
+            (10, 105),
+
+            (0, 255, 255),
+
+            scale=0.65,
+
+            thickness=2
+
+        )
+
+    else:
+
+        put_text(
+
+            display,
+
+            "ROI Selection Complete",
+
+            (10, 105),
+
+            (0, 255, 0),
+
+            scale=0.65,
+
+            thickness=2
+
+        )
+# -----------------------------------------------------------------------------
+# Draw ROIs
+# -----------------------------------------------------------------------------
+
+def draw_rois(image):
+    """
+    Draw all processing ROIs.
+
+    Parameters
+    ----------
+    image : ndarray
+
+    Returns
+    -------
+    ndarray
+    """
+
+    for name, roi in STATE["rois"].items():
+
+        y1, y2, x1, x2 = roi
+
+        cv2.rectangle(
+
+            image,
+
+            (x1, y1),
+
+            (x2, y2),
+
+            COLOURS["ROI"],
+
+            2
+
+        )
+
+        put_text(
+
+            image,
+
+            name,
+
+            (x1, y1 - 8),
+
+            COLOURS["ROI"],
+
+            scale=0.50,
+
+            thickness=1
+
+        )
+
+    return image
+
+
+# -----------------------------------------------------------------------------
+# Draw Bubble Contours
+# -----------------------------------------------------------------------------
+
+def draw_bubbles(outlet_image, bubble_results):
+    """
+    Draw detected bubbles with persistent IDs,
+    centroids, bounding boxes and trajectory.
+    """
+
+    for bubble in bubble_results["bubbles"]:
+
+        # -----------------------------------------
+        # Draw contour
+        # -----------------------------------------
+
+        cv2.drawContours(
+
+            outlet_image,
+
+            [bubble["contour"]],
+
+            -1,
+
+            COLOURS["BUBBLE"],
+
+            2
+
+        )
+
+        # -----------------------------------------
+        # Draw centroid
+        # -----------------------------------------
+
+        cx, cy = bubble["centroid"]
+
+        cv2.circle(
+
+            outlet_image,
+
+            (cx, cy),
+
+            3,
+
+            COLOURS["CENTROID"],
+
+            -1
+
+        )
+
+        # -----------------------------------------
+        # Draw ID
+        # -----------------------------------------
+
+        put_text(
+
+            outlet_image,
+
+            f"ID:{bubble['id']}",
+
+            (cx + 6, cy - 6),
+
+            COLOURS["TEXT"],
+
+            scale=0.45
+
+        )
+
+        # -----------------------------------------
+        # Draw bounding box
+        # -----------------------------------------
+
+        x, y, w, h = bubble["bounding_box"]
+
+        cv2.rectangle(
+
+            outlet_image,
+
+            (x, y),
+
+            (x + w, y + h),
+
+            (255, 255, 0),
+
+            1
+
+        )
+
+        # -----------------------------------------
+        # Draw trajectory
+        # -----------------------------------------
+
+        track = STATE["tracks"].get(bubble["id"])
+
+        if track is not None:
+
+            history = track["history"]
+
+            for i in range(1, len(history)):
+
+                cv2.line(
+
+                    outlet_image,
+
+                    history[i - 1],
+
+                    history[i],
+
+                    COLOURS["TRACK"],
+
+                    1
+
+                )
+
+    return outlet_image
+
+
+# -----------------------------------------------------------------------------
+# Draw RMI Results
+# -----------------------------------------------------------------------------
+
+def draw_rmi_results(
+    image,
+    rmi_results,
+    start_position=(40, 430)
+):
+    """
+    Draw all current RMI measurements.
+    """
+
+    x, y = start_position
+
+    for roi_name, rmi in rmi_results.items():
+
+        put_text(
+
+            image,
+
+            f"{roi_name}: {rmi:.3f}",
+
+            (x, y),
+
+            COLOURS["ROI"],
+
+            scale=0.75
+
+        )
+
+        y += 35
+
+    return image
+
+
+# -----------------------------------------------------------------------------
+# Draw Bubble Statistics
+# -----------------------------------------------------------------------------
+
+def draw_bubble_results(image, bubble_count, area_threshold, start_position):
+    """
+    Draw bubble statistics.
+    """
+
+    x, y = start_position
+
+    put_text(
+
+        image,
+
+        f"Bubbles: {bubble_count}",
+
+        (x, y),
+
+        COLOURS["BUBBLE"],
+
+        scale=0.70
+
+    )
+
+    put_text(
+
+        image,
+
+        f"Area Threshold: {area_threshold:.1f}",
+
+        (x, y + 35),
+
+        COLOURS["TEXT"],
+
+        scale=0.60
+
+    )
+
+    put_text(
+
+        image,
+
+        f"Active Tracks: {len(STATE['tracks'])}",
+
+        (x, y+70),
+
+        COLOURS["TEXT"],
+
+        scale=0.60
+
+    )
+
+    return image
+
+
+# -----------------------------------------------------------------------------
+# Draw FPS
+# -----------------------------------------------------------------------------
+
+def draw_fps(
+    image,
+    fps
+):
+    """
+    Draw current processing speed.
+    """
+
+    put_text(
+
+        image,
+
+        f"FPS: {fps:.1f}",
+
+        (700, 40),
+
+        COLOURS["TEXT"],
+
+        scale=0.70
+
+    )
+
+    return image
+
+
+# -----------------------------------------------------------------------------
+# Baseline Window
+# -----------------------------------------------------------------------------
+
+def create_baseline_display(
+    baseline_roi,
+    baseline_sigma,
+    interface_rmi
+):
+    """
+    Creates the baseline display image.
+    """
+
+    if baseline_roi is None:
+        return None
+
+    display = cv2.resize(
+
+        baseline_roi,
+
+        WINDOW_CONFIG["Baseline Interface"]["size"],
+
+        interpolation=cv2.INTER_NEAREST
+
+    )
+
+    if len(display.shape) == 2:
+
+        display = cv2.cvtColor(
+
+            display,
+
+            cv2.COLOR_GRAY2BGR
+
+        )
+
+    # ---------------------------------------------------------
+    # Create display text
+    # ---------------------------------------------------------
+
+    baseline_text = (
+
+        f"Baseline σ: {baseline_sigma:.2f}"
+
+        if baseline_sigma is not None
+
+        else "Baseline σ: ---"
+
+    )
+
+    rmi_text = (
+
+        f"Interface RMI: {interface_rmi:.3f}"
+
+        if interface_rmi is not None
+
+        else "Interface RMI: ---"
+
+    )
+
+    # ---------------------------------------------------------
+    # Draw text
+    # ---------------------------------------------------------
+
+    put_text(
+
+        display,
+
+        baseline_text,
+
+        (10, 25),
+
+        COLOURS["BASELINE_TEXT"],
+
+        scale=0.55,
+
+        thickness=1
+
+    )
+
+    put_text(
+
+        display,
+
+        rmi_text,
+
+        (10, 55),
+
+        COLOURS["BASELINE_TEXT"],
+
+        scale=0.55,
+
+        thickness=1
+
+    )
+
+    return display
+
+
+# -----------------------------------------------------------------------------
+# Main Overlay
+# -----------------------------------------------------------------------------
+
+def draw_main_overlay(
+    frame,
+    rmi_results,
+    bubble_results,
+    fps
+):
+    """
+    Draw every overlay required on the main frame.
+
+    This function is the only drawing function called
+    directly by process_frame().
+    """
+
+    draw_rois(frame)
+
+    draw_rmi_results(
+
+        frame,
+
+        rmi_results
+
+    )
+
+    draw_bubble_results(
+
+        frame,
+
+        bubble_results["count"],
+
+        bubble_results["area_threshold"],
+
+        start_position=(40, 630)
+
+    )
+
+    draw_fps(
+
+        frame,
+
+        fps
+
+    )
+
+    return frame
+
+
+# =============================================================================
+# SECTION 8
+# Frame Processing Pipeline
+# =============================================================================
+
+# LIVE PLOT FUNCTION
+def draw_time_series_opencv(data, width=400, height=250, title="Plot"):
+    """
+    Fast OpenCV-based line plot (no matplotlib).
+    """
+
+    img = np.zeros((height, width, 3), dtype=np.uint8)
+
+    if len(data) < 2:
+        return img
+
+    data = np.array(data, dtype=np.float32)
+
+    # normalize to fit screen
+    dmin, dmax = np.min(data), np.max(data)
+    if dmax - dmin < 1e-6:
+        dmax = dmin + 1e-6
+
+    scaled = (data - dmin) / (dmax - dmin)
+
+    pts = []
+    for i, v in enumerate(scaled):
+        x = int(i * (width / (len(data) - 1)))
+        y = int((1 - v) * (height - 20)) + 10
+        pts.append((x, y))
+
+    for i in range(1, len(pts)):
+        cv2.line(img, pts[i - 1], pts[i], (0, 255, 0), 1)
+
+    cv2.putText(img, title, (10, 20),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+                (255, 255, 255), 1, cv2.LINE_AA)
+
+    return img
+
+def create_time_series_plots():
+    """
+    Fast OpenCV-based plots (no matplotlib).
+    """
+
+    if len(STATE["t"]) < 2:
+        return {}
+
+    interface_rmi = STATE["rmi_history"]["Interface"]
+
+    rmi_plot = draw_time_series_opencv(
+        interface_rmi,
+        title="Interface RMI"
+    )
+
+    bubble_plot = draw_time_series_opencv(
+        STATE["bubble_history"],
+        title="Bubble Count"
+    )
+
+    return {
+        "RMI Plot": rmi_plot,
+        "Bubbles Plot": bubble_plot
+    }
+
+def update_time_series(frame_data):
+    """
+    Updates all temporal buffers from a single frame_data object.
+    """
+
+    t = frame_data["time"]
+
+    STATE["t"].append(t)
+
+    # -------------------------
+    # RMI history
+    # -------------------------
+    for key, value in frame_data["rmi"].items():
+        STATE["rmi_history"][key].append(value)
+
+    # -------------------------
+    # Sigma history
+    # -------------------------
+    for key, value in frame_data["sigma"].items():
+        STATE["sigma_history"][key].append(value)
+
+    # -------------------------
+    # Bubble + FPS
+    # -------------------------
+    STATE["bubble_history"].append(frame_data["bubbles"]["count"])
+    STATE["fps_history"].append(frame_data["fps"])
+
+# -----------------------------------------------------------------------------
+# 8.1 Preprocessing
+# -----------------------------------------------------------------------------
+def preprocess_frame(frame):
+    """
+    Performs all preprocessing required before analysis.
+
+    Returns
+    -------
+    dict
+    """
+
+    gray = grayscale_with_weights(
+
+        frame,
+
+        STATE["weights"]
+
+    )
+
+    roi_images = {}
+
+    roi_gray = {}
+
+    for roi_name, roi in STATE["rois"].items():
+
+        roi_images[roi_name] = extract_roi(frame, roi)
+
+        roi_gray[roi_name] = extract_roi(gray, roi)
+
+    return {
+
+        "frame": frame,
+
+        "gray": gray,
+
+        "roi_images": roi_images,
+
+        "roi_gray": roi_gray
+
+    }
+
+# -----------------------------------------------------------------------------
+# 8.2 Baseline Capture
+# -----------------------------------------------------------------------------
+def capture_baseline(preprocessed):
+
+    if STATE["baseline_sigma"] is not None:
+        return STATE["baseline_sigma"]
+
+
+    if STATE["frame_count"] < BASELINE_CAPTURE_FRAME:
+        return None
+
+
+    interface_roi = preprocessed["roi_gray"]["Interface"]
+
+
+    sigma = compute_baseline_sigma(
+        interface_roi,
+        PROFILE_AXES["Interface"]
+    )
+
+
+    STATE["baseline_sigma"] = sigma
+
+    STATE["baseline_roi"] = interface_roi.copy()
+
+
+    print(
+        f"Baseline captured (σ={sigma:.3f})"
+    )
+
+
+    return sigma
+
+# -----------------------------------------------------------------------------
+# 8.3 RMI Computation
+# -----------------------------------------------------------------------------
+def compute_rmi_results(preprocessed):
+    """
+    Computes RMI for every analysis ROI.
+
+    Returns
+    -------
+    tuple
+        (rmi_results, sigma_results)
+    """
+
+    rmi_results = {}
+    sigma_results = {}
+
+    # ---------------------------------------------------------
+    # Before the baseline is captured, return zeros
+    # ---------------------------------------------------------
+
+    if STATE["baseline_sigma"] is None:
+
+        for roi_name in PROFILE_AXES:
+
+            rmi_results[roi_name] = 0.0
+            sigma_results[roi_name] = 0.0
+
+        return rmi_results, sigma_results
+
+    # ---------------------------------------------------------
+    # Compute RMI normally
+    # ---------------------------------------------------------
+
+    for roi_name in PROFILE_AXES:
+
+        roi = preprocessed["roi_gray"][roi_name]
+
+        rmi, sigma = compute_rmi(
+
+            roi,
+
+            STATE["baseline_sigma"],
+
+            PROFILE_AXES[roi_name]
+
+        )
+
+        rmi_results[roi_name] = rmi
+        sigma_results[roi_name] = sigma
+
+    STATE["rmi"] = rmi_results
+    STATE["sigma"] = sigma_results
+
+    return rmi_results, sigma_results
+# -----------------------------------------------------------------------------
+# 8.4 Bubble Detection
+# -----------------------------------------------------------------------------
+def perform_bubble_detection(preprocessed):
+    """
+    Detect bubbles inside the outlet ROI.
+    """
+
+    outlet_roi = preprocessed["roi_images"]["Outlet"]
+
+    return detect_bubbles(outlet_roi)
+
+# -----------------------------------------------------------------------------
+# 8.5 Create Displays
+# -----------------------------------------------------------------------------
+def create_visualisations(
+    preprocessed,
+    rmi_results,
+    bubble_results,
+    fps
+):
+    """
+    Creates every image shown by the GUI.
+    """
+
+    display_frame = preprocessed["frame"].copy()
+
+    draw_main_overlay(
+
+        display_frame,
+
+        rmi_results,
+
+        bubble_results,
+
+        fps
+
+    )
+
+    outlet_display = preprocessed["roi_images"]["Outlet"].copy()
+
+    draw_bubbles(
+        outlet_display,
+        bubble_results
+    )
+
+    baseline_display = create_baseline_display(
+
+        STATE["baseline_roi"],
+
+        STATE["baseline_sigma"],
+
+        rmi_results["Interface"]
+
+    ) 
+
+    displays = {
+
+        "Main Frame": display_frame,
+
+        "Custom Grayscale": preprocessed["gray"],
+
+        "Outlet ROI": outlet_display,
+
+        "Bubble Threshold": bubble_results["threshold_image"],
+
+        "Baseline Interface": baseline_display
+
+    }
+
+    return displays
+
+# -----------------------------------------------------------------------------
+# 8.6 Data Frame Builder
+# -----------------------------------------------------------------------------
+def build_frame_data(frame_number, video_time, rmi_results, sigma_results, bubble_results, fps):
+    """
+    Builds a complete frame data dictionary for CSV export
+    and time-series analysis.
+
+    Stores:
+    - Frame timing
+    - RMI measurements
+    - Sigma measurements
+    - Bubble detection data
+    - Bubble tracking information
+    """
+
+    time_sec = video_time
+
+    frame_data = {
+
+        # -------------------------------------------------
+        # Frame information
+        # -------------------------------------------------
+
+        "time": time_sec,
+
+        "frame": frame_number,
+
+
+        # -------------------------------------------------
+        # RMI measurements
+        # -------------------------------------------------
+
+        "rmi": dict(rmi_results),
+
+
+        # -------------------------------------------------
+        # Sigma measurements
+        # -------------------------------------------------
+
+        "sigma": dict(sigma_results),
+
+
+        # -------------------------------------------------
+        # Bubble detection + tracking data
+        # -------------------------------------------------
+
+        "bubbles": {
+
+            # Total bubbles detected this frame
+            "count": bubble_results["count"],
+
+
+            # Persistent bubble IDs
+            "ids": [
+
+                b["id"]
+
+                for b in bubble_results["bubbles"]
+
+            ],
+
+
+            # Bubble contour areas
+            "areas": [
+
+                b["area"]
+
+                for b in bubble_results["bubbles"]
+
+            ],
+
+
+            # Bubble centroid coordinates
+            "centroids": [
+
+                b["centroid"]
+
+                for b in bubble_results["bubbles"]
+
+            ],
+
+
+            # Bubble trajectory history
+            #
+            # Retrieves the stored centroid path
+            # from STATE["tracks"] for each bubble ID.
+            #
+            # Example:
+            # [
+            #   [(20,30),(22,31),(25,33)],
+            #   [(80,50),(82,52)]
+            # ]
+            #
+
+            "trajectories": [
+
+                STATE["tracks"][b["id"]]["history"]
+
+                if b["id"] in STATE["tracks"]
+
+                else []
+
+                for b in bubble_results["bubbles"]
+
+            ],
+
+            # -------------------------------------------------
+            # Bubble velocities
+            # -------------------------------------------------
+
+            "velocities": [
+
+                np.hypot(
+
+                    b["centroid"][0] -
+                    STATE["tracks"][b["id"]]["history"][-2][0],
+
+                    b["centroid"][1] -
+                    STATE["tracks"][b["id"]]["history"][-2][1]
+
+                )
+
+                if (
+                    b["id"] in STATE["tracks"]
+                    and len(
+                        STATE["tracks"][b["id"]]["history"]
+                    ) >= 2
+                )
+
+                else 0.0
+
+                for b in bubble_results["bubbles"]
+
+            ],
+
+            # Bubble tracking age
+            "ages": [
+
+                STATE["tracks"][b["id"]]["age"]
+
+                if b["id"] in STATE["tracks"]
+
+                else 0
+
+                for b in bubble_results["bubbles"]
+
+            ],
+
+
+            # Number of missing frames
+            "missing": [
+
+                STATE["tracks"][b["id"]]["missing"]
+
+                if b["id"] in STATE["tracks"]
+
+                else 0
+
+                for b in bubble_results["bubbles"]
+
+            ],
+
+
+            "bounding_boxes": [
+
+                b["bounding_box"]
+
+                for b in bubble_results["bubbles"]
+
+            ],
+
+            "circularities": [
+
+                b["circularity"]
+
+                for b in bubble_results["bubbles"]
+
+            ],
+
+        },
+
+
+        # -------------------------------------------------
+        # Processing performance
+        # -------------------------------------------------
+
+        "fps": fps
+
+    }
+
+
+    return frame_data
+
+
+# -----------------------------------------------------------------------------
+# 8.7 Process Frame
+# -----------------------------------------------------------------------------
+def process_frame(frame, video_time):
+    """
+    Complete processing pipeline for a single frame.
+
+    Parameters
+    ----------
+    frame : ndarray
+        Current video frame.
+
+    video_time : float
+        Experimental timestamp from video file (seconds).
+
+    Returns
+    -------
+    displays : dict
+
+    frame_data : dict
+    """
+
+    # -----------------------------------------
+    # Start processing timer for FPS
+    # -----------------------------------------
+
+    start = time.perf_counter()
+
+
+    STATE["frame_count"] += 1
+
+
+    # -----------------------------------------
+    # Image preprocessing
+    # -----------------------------------------
+
+    preprocessed = preprocess_frame(frame)
+
+
+    # -----------------------------------------
+    # Baseline capture
+    # -----------------------------------------
+
+    capture_baseline(preprocessed)
+
+
+    # -----------------------------------------
+    # RMI analysis
+    # -----------------------------------------
+
+    rmi_results, sigma_results = compute_rmi_results(
+        preprocessed
+    )
+
+
+    # -----------------------------------------
+    # Bubble detection
+    # -----------------------------------------
+
+    bubble_results = perform_bubble_detection(
+        preprocessed
+    )
+
+
+    # -----------------------------------------
+    # Processing FPS
+    # -----------------------------------------
+
+    fps = (
+        1.0 /
+        (time.perf_counter() - start)
+    )
+
+    STATE["fps"] = fps
+
+
+
+    # -----------------------------------------
+    # GUI displays
+    # -----------------------------------------
+
+    displays = create_visualisations(
+        preprocessed,
+        rmi_results,
+        bubble_results,
+        fps
+    )
+
+
+
+
+    # -----------------------------------------
+    # Create experimental dataset row
+    # -----------------------------------------
+
+    frame_data = build_frame_data(
+        STATE["frame_count"],
+        video_time,
+        rmi_results,
+        sigma_results,
+        bubble_results,
+        fps
+    )
+
+
+    return displays, frame_data
+
+# =============================================================================
+# SECTION 9
+# VIDEO PROCESSING
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+# Open Video Source
+# -----------------------------------------------------------------------------
+
+def open_video(video_source):
+    """
+    Opens the input video.
+
+    Parameters
+    ----------
+    video_source : str
+
+    Returns
+    -------
+    cv2.VideoCapture
+    """
+
+    cap = cv2.VideoCapture(video_source)
+
+    if not cap.isOpened():
+        raise RuntimeError(
+            f"Unable to open video:\n{video_source}"
+        )
+
+    return cap
+
+
+# -----------------------------------------------------------------------------
+# Display Results
+# -----------------------------------------------------------------------------
+
+def display_results(displays):
+    """
+    Displays every GUI window.
+    """
+
+    for window_name, image in displays.items():
+
+        show_window(
+
+            window_name,
+
+            image
+
+        )
+
+
+# -----------------------------------------------------------------------------
+# Keyboard Controls
+# -----------------------------------------------------------------------------
+
+def handle_keyboard():
+    """
+    Handles keyboard input.
+
+    Returns
+    -------
+    bool
+
+        True  -> Continue processing
+
+        False -> Exit program
+    """
+
+    key = cv2.waitKey(1) & 0xFF
+
+    if key == 27:
+        return False
+
+    if key == ord("q"):
+        return False
+
+    return True
+
+
+# -----------------------------------------------------------------------------
+# Cleanup
+# -----------------------------------------------------------------------------
+
+def cleanup(cap):
+    """
+    Releases program resources.
+    """
+
+    cap.release()
+
+    destroy_windows()
+
+
+# -----------------------------------------------------------------------------
+# Main Video Loop
+# -----------------------------------------------------------------------------
+
+def run_video(video_source):
+
+    cap = open_video(video_source)
+
+    STATE["video_fps"] = cap.get(cv2.CAP_PROP_FPS)
+
+    print("\n==============================")
+    print("VIDEO PROCESSING")
+    print("==============================")
+    print("Press ESC or Q to quit.\n")
+
+
+    while True:
+
+        success, frame = cap.read()
+
+        if not success:
+            break
+
+
+        video_time = (
+            STATE["frame_count"]
+            /
+            cap.get(cv2.CAP_PROP_FPS)
+        )
+
+        displays, frame_data = process_frame(
+            frame,
+            video_time
+        )
+
+
+        # -------------------------------------------------
+        # Update time-series history
+        # -------------------------------------------------
+
+        update_time_series(frame_data)
+
+
+        # -------------------------------------------------
+        # Scientific analysis
+        # -------------------------------------------------
+
+        compute_running_statistics()
+
+        compute_mixing_rate()
+
+        detect_steady_state()
+
+        compute_bubble_statistics()
+
+
+        # -------------------------------------------------
+        # Update plots
+        # -------------------------------------------------
+
+        if STATE["frame_count"] % 5 == 0:
+
+            displays.update(
+                create_time_series_plots()
+            )
+
+
+        # -------------------------------------------------
+        # Store workbook data
+        # -------------------------------------------------
+
+        STATE["rmi_rows"].append(
+            build_rmi_row(frame_data)
+        )
+
+
+        STATE["bubble_rows"].extend(
+            build_bubble_rows(frame_data)
+        )
+
+
+        # -------------------------------------------------
+        # Display
+        # -------------------------------------------------
+
+        display_results(displays)
+
+
+        if not handle_keyboard():
+
+            print("Processing stopped by user.")
+            break
+
+        # store video fps
+        STATE["video_fps"] = cap.get(cv2.CAP_PROP_FPS)
+
+    cleanup(cap)
+
+# =============================================================================
+# SECTION 10
+# SCIENTIFIC ANALYSIS
+# =============================================================================
+
+def compute_running_statistics():
+    """
+    Computes running statistics for every ROI.
+
+    Results are stored inside
+
+        STATE["rmi_statistics"]
+    """
+
+    statistics = {}
+
+    for roi_name, history in STATE["rmi_history"].items():
+
+        if len(history) == 0:
+
+            continue
+
+        values = np.asarray(history)
+
+        statistics[roi_name] = {
+
+            "mean": float(np.mean(values)),
+
+            "std": float(np.std(values)),
+
+            "min": float(np.min(values)),
+
+            "max": float(np.max(values))
+
+        }
+
+    STATE["rmi_statistics"] = statistics
+
+def compute_mixing_rate():
+    """
+    Computes dRMI/dt for every ROI.
+
+    The derivative is stored in
+
+        STATE["mixing_rate"]
+    """
+
+    if len(STATE["t"]) < 2:
+
+        return
+
+    dt = STATE["t"][-1] - STATE["t"][-2]
+
+    if dt <= 0:
+
+        return
+
+    for roi_name in STATE["rmi_history"]:
+
+        history = STATE["rmi_history"][roi_name]
+
+        if len(history) < 2:
+
+            continue
+
+        drmi = history[-1] - history[-2]
+
+        rate = drmi / dt
+
+        STATE["mixing_rate"][roi_name].append(float(rate))
+
+        if len(STATE["mixing_rate"][roi_name]) > MAX_HISTORY:
+            STATE["mixing_rate"][roi_name].pop(0)
+
+def detect_steady_state():
+    """
+    Detects when Interface RMI reaches steady state.
+
+    A steady state is declared when the
+    standard deviation over the previous
+    STEADY_STATE_WINDOW frames is below
+    STEADY_STATE_THRESHOLD.
+    """
+
+    if STATE["steady_state"]["detected"]:
+        return
+
+    history = STATE["rmi_history"]["Interface"]
+
+    if len(history) < STEADY_STATE_WINDOW:
+        return
+
+    recent = np.asarray(
+        history[-STEADY_STATE_WINDOW:]
+    )
+
+    sigma = np.std(recent)
+
+    if sigma < STEADY_STATE_THRESHOLD:
+
+        STATE["steady_state"]["detected"] = True
+
+        STATE["steady_state"]["frame"] = STATE["frame_count"]
+
+        STATE["steady_state"]["time"] = STATE["t"][-1]
+
+        STATE["steady_state"]["sigma"] = float(sigma)
+
+        print(
+            f"Steady state detected at "
+            f"{STATE['t'][-1]:.2f} s"
+        )
+
+def compute_bubble_statistics():
+    """
+    Computes experiment-wide bubble statistics.
+
+    Uses active tracks rather than contours.
+
+    Results are stored in
+
+        STATE["bubble_statistics"]
+    """
+
+    tracks = list(
+
+        STATE["tracks"].values()
+
+    )
+
+    if len(tracks) == 0:
+
+        STATE["bubble_statistics"] = {}
+
+        return
+
+    areas = [
+
+        t["area"]
+
+        for t in tracks
+
+    ]
+
+    ages = [
+
+        t["age"]
+
+        for t in tracks
+
+    ]
+
+    STATE["bubble_statistics"] = {
+
+        "active_tracks":
+
+            len(tracks),
+
+        "mean_area":
+
+            float(np.mean(areas)),
+
+        "largest_area":
+
+            float(np.max(areas)),
+
+        "smallest_area":
+
+            float(np.min(areas)),
+
+        "mean_age":
+
+            float(np.mean(ages)),
+
+        "max_age":
+
+            int(np.max(ages))
+
+    }
+
+
+# =============================================================================
+# SECTION 11
+# EXPERIMENTAL WORKBOOK EXPORT
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+# Build RMI Worksheet Row
+# -----------------------------------------------------------------------------
+
+def build_rmi_row(frame_data):
+    """
+    Builds one row for the RMI_TimeSeries worksheet.
+
+    Contains:
+    - Raw RMI
+    - Sigma
+    - Running statistics
+    - Mixing rate
+    """
+
+    row = {
+
+        "Time (s)": frame_data["time"],
+
+        "Frame": frame_data["frame"],
+
+
+        # -----------------------------
+        # Interface
+        # -----------------------------
+
+        "RMI Interface":
+            frame_data["rmi"]["Interface"],
+
+        "Sigma Interface":
+            frame_data["sigma"]["Interface"],
+
+
+        # -----------------------------
+        # Mixer 1
+        # -----------------------------
+
+        "RMI Mixer 1":
+            frame_data["rmi"]["Mixer 1"],
+
+        "Sigma Mixer 1":
+            frame_data["sigma"]["Mixer 1"],
+
+
+        # -----------------------------
+        # Mixer 2
+        # -----------------------------
+
+        "RMI Mixer 2":
+            frame_data["rmi"]["Mixer 2"],
+
+        "Sigma Mixer 2":
+            frame_data["sigma"]["Mixer 2"],
+
+
+        # -----------------------------
+        # Mixer 3
+        # -----------------------------
+
+        "RMI Mixer 3":
+            frame_data["rmi"]["Mixer 3"],
+
+        "Sigma Mixer 3":
+            frame_data["sigma"]["Mixer 3"],
+
+
+        # -----------------------------
+        # Mixer 4
+        # -----------------------------
+
+        "RMI Mixer 4":
+            frame_data["rmi"]["Mixer 4"],
+
+        "Sigma Mixer 4":
+            frame_data["sigma"]["Mixer 4"],
+
+
+        # -----------------------------
+        # Performance
+        # -----------------------------
+
+        "FPS":
+            frame_data["fps"]
+
+    }
+
+
+    # Add running statistics
+
+    for roi, stats in STATE["rmi_statistics"].items():
+
+        row[f"{roi} Mean"] = stats["mean"]
+
+        row[f"{roi} STD"] = stats["std"]
+
+
+    # Add mixing rate
+
+    for roi in STATE["mixing_rate"]:
+
+        rates = STATE["mixing_rate"][roi]
+
+        if len(rates) > 0:
+
+            row[f"{roi} Mixing Rate"] = rates[-1]
+
+
+    return row
+# -----------------------------------------------------------------------------
+# Build Bubble Tracking Rows
+# -----------------------------------------------------------------------------
+
+def build_bubble_rows(frame_data):
+    """
+    Creates one row per detected bubble observation.
+
+    One row corresponds to one detected bubble in one frame.
+
+    This worksheet is intended for quantitative bubble
+    tracking analysis rather than simple bubble counting.
+
+    Returns
+    -------
+    list
+        List of dictionaries suitable for writing directly
+        to the Bubble_Tracking worksheet.
+    """
+
+    rows = []
+
+    bubbles = frame_data["bubbles"]
+
+    for i in range(bubbles["count"]):
+
+        trajectory = bubbles["trajectories"][i]
+
+        # ---------------------------------------------------------
+        # Current centroid
+        # ---------------------------------------------------------
+
+        centroid_x = bubbles["centroids"][i][0]
+        centroid_y = bubbles["centroids"][i][1]
+
+        # ---------------------------------------------------------
+        # Previous centroid (if available)
+        # ---------------------------------------------------------
+
+        if len(trajectory) >= 2:
+
+            previous_x = trajectory[-2][0]
+            previous_y = trajectory[-2][1]
+
+            delta_x = centroid_x - previous_x
+            delta_y = centroid_y - previous_y
+
+            displacement = float(
+                np.hypot(delta_x, delta_y)
+            )
+
+        else:
+
+            previous_x = ""
+            previous_y = ""
+
+            delta_x = ""
+            delta_y = ""
+
+            displacement = 0.0
+
+        # ---------------------------------------------------------
+        # Bounding box
+        # ---------------------------------------------------------
+
+        bbox = bubbles["bounding_boxes"][i]
+
+        # ---------------------------------------------------------
+        # Create worksheet row
+        # ---------------------------------------------------------
+
+        row = {
+
+            # -----------------------------
+            # Frame information
+            # -----------------------------
+
+            "Time (s)": frame_data["time"],
+
+            "Frame": frame_data["frame"],
+
+            # -----------------------------
+            # Bubble identity
+            # -----------------------------
+
+            "Bubble ID": bubbles["ids"][i],
+
+            # -----------------------------
+            # Position
+            # -----------------------------
+
+            "Centroid X": centroid_x,
+
+            "Centroid Y": centroid_y,
+
+            "Previous X": previous_x,
+
+            "Previous Y": previous_y,
+
+            "Delta X": delta_x,
+
+            "Delta Y": delta_y,
+
+            "Displacement (pixels)": displacement,
+
+            # -----------------------------
+            # Geometry
+            # -----------------------------
+
+            "Area (pixels²)": bubbles["areas"][i],
+
+            "Circularity": bubbles["circularities"][i],
+
+            # -----------------------------
+            # Bounding box
+            # -----------------------------
+
+            "Bounding Box X": bbox[0],
+
+            "Bounding Box Y": bbox[1],
+
+            "Bounding Box Width": bbox[2],
+
+            "Bounding Box Height": bbox[3],
+
+            # -----------------------------
+            # Tracking information
+            # -----------------------------
+
+            "Track Age (frames)": bubbles["ages"][i],
+
+            "Missing Frames": bubbles["missing"][i],
+
+            "Velocity":
+
+                bubbles["velocities"][i],
+
+            "Track Length": len(trajectory),
+
+            # Stored as text so Excel accepts it
+            "Trajectory": str(trajectory)
+
+        }
+
+        rows.append(row)
+
+    return rows
+# -----------------------------------------------------------------------------
+# Build Metadata Worksheet
+# -----------------------------------------------------------------------------
+
+def build_metadata():
+    """
+    Creates experiment metadata for the Metadata worksheet.
+
+    Returns
+    -------
+    list of tuples
+
+        [
+            ("Parameter", value),
+            ...
+        ]
+
+    This worksheet records:
+    - Experimental settings
+    - Calibration information
+    - ROI parameters
+    - Tracking parameters
+    - Scientific analysis parameters
+    """
+
+    metadata = [
+
+        # ----------------------------------
+        # Experiment information
+        # ----------------------------------
+
+        (
+            "Video File",
+            VIDEO_SOURCE
+        ),
+
+
+        (
+            "Analysis Type",
+            "Time-series RMI + Bubble Tracking"
+        ),
+
+
+        # ----------------------------------
+        # ROI settings
+        # ----------------------------------
+
+        (
+            "ROI Width",
+            ROI_WIDTH
+        ),
+
+        (
+            "ROI Height",
+            ROI_HEIGHT
+        ),
+
+        (
+            "Outlet ROI Width",
+            OUTLET_WIDTH
+        ),
+
+        (
+            "Outlet ROI Height",
+            OUTLET_HEIGHT
+        ),
+
+        (
+            "Selected ROI Centres",
+            str(STATE["roi_centres"])
+        ),
+
+        (
+            "Generated ROIs",
+            str(STATE["rois"])
+        ),
+
+
+
+        # ----------------------------------
+        # Calibration
+        # ----------------------------------
+
+        (
+            "Patch Size",
+            PATCH_SIZE
+        ),
+
+
+        (
+            "Optimised RGB Weights",
+            str(STATE["weights"])
+        ),
+
+
+        (
+            "Sigma Max",
+            STATE["sigma_max"]
+        ),
+
+
+        (
+            "Baseline Sigma",
+            STATE["baseline_sigma"]
+        ),
+
+
+
+        # ----------------------------------
+        # Calibration fluid intensities
+        # ----------------------------------
+
+        (
+            "Blue Intensity",
+            STATE["fluid_intensities"]["Blue"]
+            if STATE["fluid_intensities"]
+            else None
+        ),
+
+
+        (
+            "Yellow Intensity",
+            STATE["fluid_intensities"]["Yellow"]
+            if STATE["fluid_intensities"]
+            else None
+        ),
+
+
+        # ----------------------------------
+        # Bubble detection parameters
+        # ----------------------------------
+
+        (
+            "Bubble Area Ratio",
+            BUBBLE_AREA_RATIO
+        ),
+
+
+        (
+            "Tracking Distance (pixels)",
+            TRACKING_DISTANCE
+        ),
+
+
+        (
+            "Maximum Missing Frames",
+            MAX_MISSING_FRAMES
+        ),
+
+
+
+        # ----------------------------------
+        # Scientific analysis parameters
+        # ----------------------------------
+
+        (
+            "Steady State Window",
+            STEADY_STATE_WINDOW
+        ),
+
+
+        (
+            "Steady State Threshold",
+            STEADY_STATE_THRESHOLD
+        )
+
+    ]
+
+
+    return metadata
+
+# -----------------------------------------------------------------------------
+# Build Summary Worksheet
+# -----------------------------------------------------------------------------
+
+def build_summary():
+
+    summary = {}
+
+
+    # -----------------------------
+    # RMI statistics
+    # -----------------------------
+
+    for roi, values in STATE["rmi_history"].items():
+
+        if len(values) > 0:
+
+            summary[f"{roi} Mean RMI"] = (
+                np.mean(values)
+            )
+
+
+            summary[f"{roi} Maximum RMI"] = (
+                np.max(values)
+            )
+
+
+            summary[f"{roi} Minimum RMI"] = (
+                np.min(values)
+            )
+
+
+    # -----------------------------
+    # Mixing rate
+    # -----------------------------
+
+    for roi, values in STATE["mixing_rate"].items():
+
+        if len(values) > 0:
+
+            summary[f"{roi} Peak Mixing Rate"] = (
+                np.max(values)
+            )
+
+
+            summary[f"{roi} Average Mixing Rate"] = (
+                np.mean(values)
+            )
+
+
+    # -----------------------------
+    # Steady state
+    # -----------------------------
+
+    summary["Steady State Detected"] = (
+        STATE["steady_state"]["detected"]
+    )
+
+
+    summary["Steady State Frame"] = (
+        STATE["steady_state"]["frame"]
+    )
+
+
+    summary["Steady State Time"] = (
+        STATE["steady_state"]["time"]
+    )
+
+
+    # -----------------------------
+    # Bubble statistics
+    # -----------------------------
+
+    for key,value in STATE["bubble_statistics"].items():
+
+        summary[f"Bubble {key}"] = value
+
+
+    return summary
+
+# -----------------------------------------------------------------------------
+# Save Experiment Workbook
+# -----------------------------------------------------------------------------
+
+def save_experiment_workbook(output_dir, filename=None):
+    """
+    Saves the complete experiment as an Excel workbook.
+
+    Worksheets
+    ----------
+    1. RMI_TimeSeries
+        Frame-by-frame RMI, sigma,
+        running statistics and mixing rates.
+
+    2. Bubble_Tracking
+        Individual bubble observations.
+
+    3. Metadata
+        Experimental parameters.
+
+    4. Summary
+        Final experiment statistics.
+
+    Returns
+    -------
+    str
+        Saved workbook path.
+    """
+
+    # ---------------------------------------------------------
+    # Validate data
+    # ---------------------------------------------------------
+
+    if len(STATE["rmi_rows"]) == 0:
+
+        raise ValueError(
+            "No RMI time-series data available."
+        )
+
+
+    # ---------------------------------------------------------
+    # Create output directory
+    # ---------------------------------------------------------
+
+    os.makedirs(
+        output_dir,
+        exist_ok=True
+    )
+
+
+    # ---------------------------------------------------------
+    # Filename generation
+    # ---------------------------------------------------------
+
+    if filename is None:
+
+        video_name = os.path.splitext(
+            os.path.basename(VIDEO_SOURCE)
+        )[0]
+
+
+        timestamp = datetime.now().strftime(
+            "%Y%m%d_%H%M%S"
+        )
+
+
+        filename = (
+            f"{video_name}_"
+            f"{timestamp}_"
+            f"Analysis.xlsx"
+        )
+
+
+    filepath = os.path.join(
+        output_dir,
+        filename
+    )
+
+
+
+    # ---------------------------------------------------------
+    # Create workbook
+    # ---------------------------------------------------------
+
+    workbook = Workbook()
+
+
+
+    # =========================================================
+    # SHEET 1 — RMI Time Series
+    # =========================================================
+
+    ws = workbook.active
+
+    ws.title = "RMI_TimeSeries"
+
+
+    rmi_headers = list(
+        STATE["rmi_rows"][0].keys()
+    )
+
+
+    ws.append(
+        rmi_headers
+    )
+
+
+    for row in STATE["rmi_rows"]:
+
+        ws.append(
+
+            [
+                row[column]
+                for column in rmi_headers
+            ]
+
+        )
+
+
+
+    # =========================================================
+    # SHEET 2 — Bubble Tracking
+    # =========================================================
+
+    ws = workbook.create_sheet(
+        "Bubble_Tracking"
+    )
+
+
+    if len(STATE["bubble_rows"]) > 0:
+
+
+        bubble_headers = list(
+            STATE["bubble_rows"][0].keys()
+        )
+
+
+        ws.append(
+            bubble_headers
+        )
+
+
+        for row in STATE["bubble_rows"]:
+
+            ws.append(
+
+                [
+                    row[column]
+                    for column in bubble_headers
+                ]
+
+            )
+
+
+
+    # =========================================================
+    # SHEET 3 — Metadata
+    # =========================================================
+
+    ws = workbook.create_sheet(
+        "Metadata"
+    )
+
+
+    ws.append(
+        [
+            "Parameter",
+            "Value"
+        ]
+    )
+
+
+    metadata = build_metadata()
+
+
+    for parameter,value in metadata:
+
+        ws.append(
+            [
+                parameter,
+                value
+            ]
+        )
+
+
+
+    # =========================================================
+    # SHEET 4 — Summary
+    # =========================================================
+
+    ws = workbook.create_sheet(
+        "Summary"
+    )
+
+
+    ws.append(
+        [
+            "Statistic",
+            "Value"
+        ]
+    )
+
+
+    summary = build_summary()
+
+
+    for statistic,value in summary.items():
+
+        ws.append(
+            [
+                statistic,
+                value
+            ]
+        )
+
+
+
+    # =========================================================
+    # Formatting
+    # =========================================================
+
+    for ws in workbook.worksheets:
+
+
+        ws.freeze_panes = "A2"
+
+
+        for column_cells in ws.columns:
+
+
+            max_length = max(
+
+                len(str(cell.value))
+                if cell.value is not None
+                else 0
+
+                for cell in column_cells
+
+            )
+
+
+            ws.column_dimensions[
+                column_cells[0].column_letter
+            ].width = max_length + 4
+
+
+
+    # ---------------------------------------------------------
+    # Save workbook
+    # ---------------------------------------------------------
+
+    workbook.save(
+        filepath
+    )
+
+
+    print(
+        "\n========================================"
+    )
+
+    print(
+        "EXPERIMENT WORKBOOK SAVED"
+    )
+
+    print(
+        "========================================"
+    )
+
+
+    print(
+        f"Location : {filepath}"
+    )
+
+
+    print(
+        f"RMI rows : {len(STATE['rmi_rows'])}"
+    )
+
+
+    print(
+        f"Bubble rows : {len(STATE['bubble_rows'])}"
+    )
+
+
+    return filepath
+
+# =============================================================================
+# SECTION 12
+# INITIALISE STATE AND MAIN
+# =============================================================================
+# -----------------------------------------------------------------------------
+# Initialise Runtime State
+# -----------------------------------------------------------------------------
+
+def initialise_state():
+    """
+    Resets all runtime variables for a new experiment.
+    """
+
+    STATE["experiment_start_time"] = datetime.now()
+
+    # -----------------------------
+    # Frame information
+    # -----------------------------
+
+    STATE["frame_count"] = 0
+    STATE["fps"] = 0.0
+    STATE["video_fps"] = 0.0
+
+    # -----------------------------
+    # Calibration
+    # -----------------------------
+
+    STATE["weights"] = None
+    STATE["sigma_max"] = None
+    STATE["fluid_intensities"] = None
+
+    # -----------------------------
+    # ROI selection
+    # -----------------------------
+
+    STATE["roi_centres"] = {}
+    STATE["rois"] = {}
+
+    # -----------------------------
+    # Baseline
+    # -----------------------------
+
+    STATE["baseline_sigma"] = None
+    STATE["baseline_roi"] = None
+
+    # -----------------------------
+    # Current measurements
+    # -----------------------------
+
+    STATE["rmi"] = {}
+    STATE["sigma"] = {}
+
+    # -----------------------------
+    # Bubble tracking
+    # -----------------------------
+
+    STATE["tracks"] = {}
+    STATE["next_track_id"] = 1
+
+    # -----------------------------
+    # Workbook
+    # -----------------------------
+
+    STATE["rmi_rows"] = []
+    STATE["bubble_rows"] = []
+
+    # -----------------------------
+    # Time series
+    # -----------------------------
+
+    STATE["t"] = []
+
+    for key in STATE["rmi_history"]:
+        STATE["rmi_history"][key] = []
+
+    for key in STATE["sigma_history"]:
+        STATE["sigma_history"][key] = []
+
+    for key in STATE["mixing_rate"]:
+        STATE["mixing_rate"][key] = []
+
+    STATE["bubble_history"] = []
+    STATE["bubble_velocity_history"] = []
+    STATE["fps_history"] = []
+
+    # -----------------------------
+    # Scientific analysis
+    # -----------------------------
+
+    STATE["rmi_statistics"] = {}
+
+    STATE["steady_state"] = {
+
+        "detected": False,
+        "frame": None,
+        "time": None,
+        "sigma": None
+
+    }
+
+    STATE["bubble_statistics"] = {
+
+        "active_tracks": 0,
+
+        "mean_area": 0,
+
+        "largest_area": 0,
+
+        "smallest_area": 0,
+
+        "mean_age": 0,
+
+        "max_age": 0
+
+    }
+
+def main():
+    """
+    Entry point for the RMI + Bubble Detection pipeline.
+
+    Program workflow
+    ---------------
+    1. Initialise experiment state
+    2. Create GUI windows
+    3. Perform grayscale calibration
+    4. Select analysis ROIs
+    5. Process experimental video
+    6. Export experiment workbook
+    7. Cleanup resources
+    """
+
+    print("\n====================================")
+    print("COMPUTER VISION MIXING ANALYSIS")
+    print("RMI + BUBBLE DETECTION PIPELINE")
+    print("====================================\n")
+
+
+    # -------------------------------------------------------------------------
+    # 1. Configuration
+    # -------------------------------------------------------------------------
+
+    video_source = VIDEO_SOURCE
+
+    patch_size = PATCH_SIZE
+
+    # -------------------------------------------------------------------------
+    # 2. Initialise runtime STATE
+    # -------------------------------------------------------------------------
+
+    initialise_state()
+
+    # -------------------------------------------------------------------------
+    # 3. Create GUI windows
+    # -------------------------------------------------------------------------
+
+    create_windows()
+
+    # -------------------------------------------------------------------------
+    # 4. Calibration
+    # -------------------------------------------------------------------------
+
+    print("Starting calibration...\n")
+
+    calibration = run_calibration(
+        video_source,
+        patch_size
+    )
+
+    STATE["weights"] = calibration["weights"]
+
+    STATE["sigma_max"] = calibration["sigma_max"]
+
+    STATE["fluid_intensities"] = calibration["fluid_intensities"]
+
+    print("\nCalibration complete.\n")
+
+    print("Starting ROI selection...\n")
+
+    run_roi_selection(video_source)
+
+    print("ROI selection complete.\n")
+
+    # -------------------------------------------------------------------------
+    # 5. Video Processing
+    # -------------------------------------------------------------------------
+
+    print("Starting video processing...\n")
+
+    run_video(video_source)
+
+    print("\nVideo processing complete.\n")
+
+    # -------------------------------------------------------------------------
+    # 6. Save Experiment Workbook
+    # -------------------------------------------------------------------------
+
+    print("Saving experiment workbook...\n")
+
+    save_experiment_workbook(WORKBOOK_FOLDER)
+
+    # -------------------------------------------------------------------------
+    # 7. Shutdown
+    # -------------------------------------------------------------------------
+
+    destroy_windows()
+
+    print("\n====================================")
+    print("PIPELINE COMPLETE")
+    print("====================================\n")
+
+# -----------------------------------------------------------------------------
+# Program entry point
+# -----------------------------------------------------------------------------
+
+if __name__ == "__main__":
+
+    main()
